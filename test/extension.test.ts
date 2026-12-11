@@ -167,6 +167,17 @@ describe("linear extension in a real OMP session", () => {
 			expect(seen).toContain("linear_team_get");
 			const body = JSON.stringify(model.requests[0]!);
 			expect(body).not.toContain(`xd://${SEARCH_TOOL}`);
+			// Gemini rejects a schema node whose `required` names a field its own `properties` lacks.
+			const undeclared: string[] = [];
+			const walk = (node: unknown): void => {
+				if (Array.isArray(node)) return node.forEach(walk);
+				if (!node || typeof node !== "object") return;
+				const { required, properties } = node as { required?: unknown; properties?: Record<string, unknown> };
+				if (Array.isArray(required)) undeclared.push(...required.filter(name => !properties || !(name in properties)));
+				Object.values(node).forEach(walk);
+			};
+			walk(model.requests[0]!);
+			expect(undeclared).toEqual([]);
 			const all = session.getAllToolNames();
 			expect(all.filter(isLinearOperation).length).toBe(495);
 			for (const name of ["linear_graphql", "linear_schema_help", "linear_connections", "linear_agent_activity_add", "lm_issueCreate", "lq_issue"]) {

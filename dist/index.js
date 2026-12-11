@@ -14115,6 +14115,20 @@ function instance(ctor, name) {
   return { k: "instance", ctor, expected: `${/^[AEIOU]/.test(name) ? "an" : "a"} ${name} instance` };
 }
 var keywordFactories = {
+  number: () => ({ k: "number" }),
+  "number.integer": () => ({ k: "number", int: true }),
+  boolean: () => ({ k: "boolean" }),
+  bigint: () => ({ k: "bigint" }),
+  symbol: () => ({ k: "symbol" }),
+  never: () => ({ k: "never" }),
+  null: () => ({ k: "null" }),
+  undefined: () => ({ k: "undefined" }),
+  unknown: () => ({ k: "unknown" }),
+  any: () => ({ k: "unknown" }),
+  object: () => ({ k: "anyobject" }),
+  Date: () => ({ k: "instance", ctor: Date, expected: "a Date" }),
+  true: () => ({ k: "lit", v: true }),
+  false: () => ({ k: "lit", v: false }),
   string: () => ({ k: "string" }),
   Key: () => ({ k: "union", members: [{ k: "string" }, { k: "symbol" }] }),
   "unknown.any": () => ({ k: "unknown" }),
@@ -14287,7 +14301,7 @@ var keywordFactories = {
   "parse.bigint": () => morph(pattern(INTEGER, "an integer string"), (value) => BigInt(value), { k: "bigint" })
 };
 function keywordIR(name) {
-  return keywordFactories[name]?.();
+  return Object.hasOwn(keywordFactories, name) ? keywordFactories[name]() : undefined;
 }
 function patternIR(regex) {
   return pattern(regex, `a string matching ${regex}`);
@@ -14297,7 +14311,7 @@ function templateIR(source) {
   let index = 0;
   const placeholder = /\$\{(string|number|bigint|boolean)\}/g;
   for (let match = placeholder.exec(source);match; match = placeholder.exec(source)) {
-    patternSource += escapeRegex(source.slice(index, match.index));
+    patternSource += RegExp.escape(source.slice(index, match.index));
     switch (match[1]) {
       case "number":
         patternSource += "[+-]?(?:\\d+(?:\\.\\d*)?|\\.\\d+)";
@@ -14313,11 +14327,8 @@ function templateIR(source) {
     }
     index = match.index + match[0].length;
   }
-  patternSource += `${escapeRegex(source.slice(index))}$`;
+  patternSource += `${RegExp.escape(source.slice(index))}$`;
   return pattern(new RegExp(patternSource), `a string matching \`${source}\``);
-}
-function escapeRegex(value) {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
 // node_modules/@oh-my-pi/omptype/src/ir.ts
@@ -14328,7 +14339,13 @@ var kAlias = Symbol("omptype.hasAlias");
 var kAliasOwner = Symbol("omptype.hasAliasOwner");
 var kSimple = Symbol("omptype.simple");
 var kSimpleOwner = Symbol("omptype.simpleOwner");
-var SIMPLE_OPS = "|&()[]=?%,#";
+var operators = Object.create(null);
+for (const v of ["|", "&", "(", ")", "[", "]", "=", "?", "%", ",", "#", "<", ">", "<=", ">=", "=="]) {
+  operators[v] = { t: "op", v };
+}
+function isIdentifierStart(code) {
+  return code >= 65 && code <= 90 || code >= 97 && code <= 122 || code === 95 || code === 36;
+}
 function tokenize2(src) {
   const toks = [];
   let i = 0;
@@ -14338,6 +14355,17 @@ function tokenize2(src) {
     if (c === " " || c === "\t" || c === `
 ` || c === "\r") {
       i++;
+      continue;
+    }
+    const op = operators[c];
+    if (op) {
+      if ((c === "=" || c === "<" || c === ">") && src[i + 1] === "=") {
+        toks.push(operators[`${c}=`]);
+        i += 2;
+      } else {
+        toks.push(op);
+        i++;
+      }
       continue;
     }
     if (c === "d" && (src[i + 1] === "'" || src[i + 1] === '"')) {
@@ -14401,40 +14429,24 @@ function tokenize2(src) {
       if (/^-?(?:0|[1-9]\d*)n$/.test(raw) && raw !== "-0n") {
         toks.push({ t: "bigint", v: BigInt(raw.slice(0, -1)) });
       } else {
-        const valid = /^-?(?:0|[1-9]\d*)(?:\.\d+)?$/.test(raw) && !Object.is(Number(raw), -0) && String(Number(raw)) === raw;
+        const value = Number(raw);
+        const valid = /^-?(?:0|[1-9]\d*)(?:\.\d+)?$/.test(raw) && !Object.is(value, -0) && String(value) === raw;
         if (!valid)
           throw new OmpTypeError(`Malformed number literal '${raw}'`);
-        toks.push({ t: "num", v: Number(raw) });
+        toks.push({ t: "num", v: value });
       }
       i = j;
       continue;
     }
-    if (/[a-zA-Z_$]/.test(c)) {
+    if (isIdentifierStart(src.charCodeAt(i))) {
       let j = i + 1;
-      while (j < n && /[\w.$]/.test(src[j]))
-        j++;
+      for (;j < n; j++) {
+        const code = src.charCodeAt(j);
+        if (!isIdentifierStart(code) && (code < 48 || code > 57) && code !== 46)
+          break;
+      }
       toks.push({ t: "id", v: src.slice(i, j) });
       i = j;
-      continue;
-    }
-    if (c === "<" || c === ">") {
-      if (src[i + 1] === "=") {
-        toks.push({ t: "op", v: `${c}=` });
-        i += 2;
-      } else {
-        toks.push({ t: "op", v: c });
-        i++;
-      }
-      continue;
-    }
-    if (c === "=" && src[i + 1] === "=") {
-      toks.push({ t: "op", v: "==" });
-      i += 2;
-      continue;
-    }
-    if (SIMPLE_OPS.includes(c)) {
-      toks.push({ t: "op", v: c });
-      i++;
       continue;
     }
     throw new OmpTypeError(`unexpected character '${c}' in "${src}"`);
@@ -14442,25 +14454,15 @@ function tokenize2(src) {
   return toks;
 }
 var CMP = { "<": true, "<=": true, ">": true, ">=": true };
-var KEYWORDS = {
-  number: () => ({ k: "number" }),
-  "number.integer": () => ({ k: "number", int: true }),
-  boolean: () => ({ k: "boolean" }),
-  bigint: () => ({ k: "bigint" }),
-  symbol: () => ({ k: "symbol" }),
-  never: () => ({ k: "never" }),
-  null: () => ({ k: "null" }),
-  undefined: () => ({ k: "undefined" }),
-  unknown: () => ({ k: "unknown" }),
-  any: () => ({ k: "unknown" }),
-  object: () => ({ k: "anyobject" }),
-  Date: () => ({ k: "instance", ctor: Date, expected: "a Date" }),
-  true: () => ({ k: "lit", v: true }),
-  false: () => ({ k: "lit", v: false })
-};
 var THIS_ONLY_RESOLVERS = new WeakSet;
 function markThisOnlyResolver(resolve) {
   THIS_ONLY_RESOLVERS.add(resolve);
+}
+function resolveIdentifier(name, src, resolve) {
+  const ir = resolve?.(name) ?? keywordIR(name);
+  if (!ir)
+    throw new OmpTypeError(`unknown keyword "${name}" in "${src}"`);
+  return ir;
 }
 
 class StrParser {
@@ -14673,13 +14675,7 @@ class StrParser {
         const element = this.parsePrimary();
         if (!this.#eatOp(">"))
           throw new OmpTypeError(`expected '>' in "${this.#src}"`);
-        const array = { k: "array", el: element, desc: "an object" };
-        return {
-          k: "morph",
-          input: { k: "union", members: [element, array] },
-          fn: (value) => Array.isArray(value) ? value : [value],
-          out: array
-        };
+        return liftFromIR(element);
       }
       if (t.v === "Record" && this.#peek()?.t === "op" && this.#peek()?.v === "<") {
         const arguments_ = this.#parseGenericArguments();
@@ -14694,12 +14690,7 @@ class StrParser {
           throw new OmpTypeError(`unknown generic "${t.v}" in "${this.#src}"`);
         return instantiated;
       }
-      const scoped = this.#resolve?.(t.v);
-      const make = KEYWORDS[t.v];
-      const keyword = scoped ?? make?.() ?? keywordIR(t.v);
-      if (!keyword)
-        throw new OmpTypeError(`unknown keyword "${t.v}" in "${this.#src}"`);
-      return keyword;
+      return resolveIdentifier(t.v, this.#src, this.#resolve);
     }
     throw new OmpTypeError(`unexpected token in "${this.#src}"`);
   }
@@ -14711,7 +14702,7 @@ function isWhitespaceAt(src, index) {
   return code === 32 || code >= 9 && code <= 13 || code > 127 && /\s/.test(src[index]);
 }
 function parseLiteralUnion(src) {
-  const members = [];
+  let members;
   let index = 0;
   while (index < src.length && isWhitespaceAt(src, index))
     index++;
@@ -14722,27 +14713,25 @@ function parseLiteralUnion(src) {
     const end = src.indexOf(quote, index + 1);
     if (end < 0)
       return;
-    members.push({ k: "lit", v: src.slice(index + 1, end) });
+    const value = src.slice(index + 1, end);
+    if (value.includes("\\"))
+      return;
+    const member = { k: "lit", v: value };
+    members?.push(member);
     index = end + 1;
     while (index < src.length && isWhitespaceAt(src, index))
       index++;
     if (index === src.length) {
-      const ir = members.length === 1 ? members[0] : { k: "union", members };
-      let simple = true;
-      for (let member = 1;simple && member < members.length; member++) {
-        for (let previous = 0;previous < member; previous++) {
-          if (members[previous].k === "lit" && members[previous].v === members[member].v) {
-            simple = false;
-            break;
-          }
-        }
-      }
-      ir[kSimple] = simple;
+      if (!members)
+        return member;
+      const ir = { k: "union", members };
+      ir[kSimple] = isSimpleUnion(members);
       ir[kSimpleOwner] = ir;
       return ir;
     }
     if (src[index] !== "|")
       return;
+    members ??= [member];
     index++;
     while (index < src.length && isWhitespaceAt(src, index))
       index++;
@@ -14807,6 +14796,9 @@ function mergeObjectIR(left, right) {
   if (left.k !== "object" || right.k !== "object") {
     throw new OmpTypeError("Merge requires object arguments");
   }
+  return mergeObjects(left, right);
+}
+function mergeObjects(left, right) {
   const props = [...left.props];
   for (const prop of right.props) {
     const index = props.findIndex((candidate) => candidate.key === prop.key);
@@ -14824,19 +14816,21 @@ function mergeObjectIR(left, right) {
     extras: right.extras === "keep" ? left.extras : right.extras
   };
 }
+function liftFromIR(element) {
+  const array = { k: "array", el: element, desc: "an object" };
+  return {
+    k: "morph",
+    input: { k: "union", members: [element, array] },
+    fn: (value) => Array.isArray(value) ? value : [value],
+    out: array
+  };
+}
 function parseGeneric(src, resolve) {
   const generic = genericArguments(src);
   if (generic === undefined)
     return;
   if (generic.name === "Array.liftFrom" && generic.args.length === 1) {
-    const element = parseDef(generic.args[0], resolve);
-    const array = { k: "array", el: element, desc: "an object" };
-    return {
-      k: "morph",
-      input: { k: "union", members: [element, array] },
-      fn: (value) => Array.isArray(value) ? value : [value],
-      out: array
-    };
+    return liftFromIR(parseDef(generic.args[0], resolve));
   }
   if (generic.name === "Record" && generic.args.length === 2) {
     return { k: "object", props: [], index: parseDef(generic.args[1], resolve), extras: "keep" };
@@ -14877,8 +14871,6 @@ function distributeFilter(base, target, keepAssignable) {
   return retained.length === 1 ? retained[0] : { k: "union", members: retained };
 }
 function parseRegexExec(src) {
-  if (!src.startsWith("x/"))
-    return;
   const end = src.lastIndexOf("/");
   if (end < 2)
     throw new OmpTypeError(`unterminated regular expression in "${src}"`);
@@ -14903,6 +14895,21 @@ function parseStringDef(src, resolve) {
     const cached = stringDefCache.get(src);
     if (cached)
       return cached;
+  }
+  if (/^[A-Za-z_$][\w.$]*(?:\[\])?$/.test(src)) {
+    const array = src.endsWith("]");
+    const name = array ? src.slice(0, -2) : src;
+    if (name !== "keyof") {
+      const element = resolveIdentifier(name, src, resolve);
+      const parsed = {
+        ir: array ? { k: "array", el: element } : element,
+        hasDefault: false,
+        optional: false
+      };
+      if (cacheable && stringDefCache.size < STRING_DEF_CACHE_MAX)
+        stringDefCache.set(src, parsed);
+      return parsed;
+    }
   }
   const pipeIndex = src.indexOf("|>");
   if (pipeIndex >= 0) {
@@ -14929,9 +14936,17 @@ function parseStringDef(src, resolve) {
       stringDefCache.set(src, parsed);
     return parsed;
   }
-  let ir = parseLiteralUnion(src) ?? parseRegexExec(src) ?? parseGeneric(src, resolve);
-  if (ir === undefined && src.startsWith("`") && src.endsWith("`")) {
-    ir = templateIR(src.slice(1, -1));
+  const first = src[0];
+  let ir;
+  if (first === "'" || first === '"' || isWhitespaceAt(src, 0))
+    ir = parseLiteralUnion(src);
+  if (ir === undefined) {
+    if (src.startsWith("x/"))
+      ir = parseRegexExec(src);
+    else if (src.endsWith(">"))
+      ir = parseGeneric(src, resolve);
+    else if (first === "`" && src.endsWith("`"))
+      ir = templateIR(src.slice(1, -1));
   }
   const parsed = ir === undefined ? new StrParser(src, resolve).parseTop() : { ir, hasDefault: false, optional: false };
   if (cacheable && stringDefCache.size < STRING_DEF_CACHE_MAX)
@@ -15387,11 +15402,52 @@ function addObjectProp(props, spreadKeys, prop) {
     throw new OmpTypeError(`duplicate object key ${String(prop.key)}`);
   props[previous] = prop;
 }
+function parseProp(key, opt, val, resolve) {
+  if (typeof val === "string") {
+    const parsed = parseStringDef(val, resolve);
+    const prop = { key, opt: opt || parsed.optional, val: parsed.ir };
+    if (parsed.hasDefault) {
+      prop.def = parsed.def;
+      prop.hasDefault = true;
+    }
+    return prop;
+  }
+  if (Array.isArray(val) && val.length === 2 && val[1] === "?") {
+    return { key, opt: true, val: parseDef(val[0], resolve) };
+  }
+  if (Array.isArray(val) && val.length === 3 && val[1] === "=") {
+    return {
+      key,
+      opt,
+      val: parseDef(val[0], resolve),
+      def: val[2],
+      defFactory: typeof val[2] === "function",
+      hasDefault: true
+    };
+  }
+  if (isEmbedded(val)) {
+    return val.hasDefault ? {
+      key,
+      opt,
+      val: embed(val),
+      def: val.hasDefaultOutput ? val.defaultOutput : val.defaultValue,
+      defFactory: typeof val.defaultValue === "function",
+      hasDefault: true,
+      defValidated: val.hasDefaultOutput
+    } : { key, opt, val: embed(val) };
+  }
+  return {
+    key,
+    opt,
+    val: isObjectDefinition(val) ? parseObjectDefinition(val, resolve) : parseDef(val, resolve)
+  };
+}
 function parseObjectDefinition(def, resolve) {
   const props = [];
   let spreadKeys;
   let normalizedKey;
   let normalizedKeys;
+  let optionalRunStart = 0;
   let indexes;
   let extras = "keep";
   let simple = true;
@@ -15437,9 +15493,10 @@ function parseObjectDefinition(def, resolve) {
       }
       if (spread.extras !== "keep")
         extras = spread.extras;
+      optionalRunStart = props.length;
       continue;
     }
-    if (typeof originalKey === "string" && originalKey.startsWith("[") && originalKey.endsWith("]")) {
+    if (originalKey[0] === "[" && originalKey.endsWith("]")) {
       let value;
       if (typeof val === "string") {
         const parsed = parseStringDef(val, resolve);
@@ -15470,54 +15527,24 @@ function parseObjectDefinition(def, resolve) {
       const objectIndexes = indexes ?? { patterns: [] };
       indexes = objectIndexes;
       indexKeyKind(key, value, props, objectIndexes);
+      optionalRunStart = props.length;
       if (simple && (!isSimpleIR(key) || !isSimpleIR(value)))
         simple = false;
       continue;
     }
-    const escapedOptional = typeof originalKey === "string" && originalKey.endsWith("\\?");
-    const escapedMeta = typeof originalKey === "string" && (originalKey === "\\+" || originalKey === "\\..." || originalKey.startsWith("\\["));
-    const rawKey = escapedOptional ? `${originalKey.slice(0, -2)}?` : escapedMeta ? originalKey.slice(1) : originalKey;
-    const opt = typeof rawKey === "string" && !escapedOptional && !escapedMeta && rawKey.endsWith("?");
-    const key = opt ? rawKey.slice(0, -1) : rawKey;
-    let prop;
-    if (typeof val === "string") {
-      const parsed = parseStringDef(val, resolve);
-      prop = { key, opt: opt || parsed.optional, val: parsed.ir };
-      if (parsed.hasDefault) {
-        prop.def = parsed.def;
-        prop.hasDefault = true;
-      }
-    } else if (Array.isArray(val) && val.length === 2 && val[1] === "?") {
-      prop = { key, opt: true, val: parseDef(val[0], resolve) };
-    } else if (Array.isArray(val) && val.length === 3 && val[1] === "=") {
-      prop = {
-        key,
-        opt,
-        val: parseDef(val[0], resolve),
-        def: val[2],
-        defFactory: typeof val[2] === "function",
-        hasDefault: true
-      };
-    } else if (isEmbedded(val)) {
-      prop = val.hasDefault ? {
-        key,
-        opt,
-        val: embed(val),
-        def: val.hasDefaultOutput ? val.defaultOutput : val.defaultValue,
-        defFactory: typeof val.defaultValue === "function",
-        hasDefault: true,
-        defValidated: val.hasDefaultOutput
-      } : { key, opt, val: embed(val) };
-    } else {
-      prop = {
-        key,
-        opt,
-        val: isObjectDefinition(val) ? parseObjectDefinition(val, resolve) : parseDef(val, resolve)
-      };
-    }
+    const question = originalKey.endsWith("?");
+    const escapedOptional = question && originalKey.endsWith("\\?");
+    const escapedMeta = originalKey[0] === "\\" && (originalKey === "\\+" || originalKey === "\\..." || originalKey.startsWith("\\["));
+    const opt = question && !escapedOptional && !escapedMeta;
+    const key = opt ? originalKey.slice(0, -1) : escapedOptional ? `${originalKey.slice(0, -2)}?` : escapedMeta ? originalKey.slice(1) : originalKey;
+    const prop = parseProp(key, opt, val, resolve);
     if (key !== originalKey) {
-      if (!spreadKeys?.has(key) && props.some((candidate) => candidate.key === key)) {
-        throw new OmpTypeError(`duplicate object key ${String(key)}`);
+      if (!spreadKeys?.has(key)) {
+        const end = opt ? optionalRunStart : props.length;
+        for (let i = 0;i < end; i++) {
+          if (props[i].key === key)
+            throw new OmpTypeError(`duplicate object key ${String(key)}`);
+        }
       }
       if (normalizedKey === undefined)
         normalizedKey = key;
@@ -15533,47 +15560,14 @@ function parseObjectDefinition(def, resolve) {
     if (simple && (prop.hasDefault || !isSimpleIR(prop.val)))
       simple = false;
     addObjectProp(props, spreadKeys, prop);
+    if (!opt)
+      optionalRunStart = props.length;
   }
   for (const key of Object.getOwnPropertySymbols(def)) {
     if (!Object.prototype.propertyIsEnumerable.call(def, key))
       continue;
     const val = def[key];
-    let prop;
-    if (typeof val === "string") {
-      const parsed = parseStringDef(val, resolve);
-      prop = { key, opt: parsed.optional, val: parsed.ir };
-      if (parsed.hasDefault) {
-        prop.def = parsed.def;
-        prop.hasDefault = true;
-      }
-    } else if (Array.isArray(val) && val.length === 2 && val[1] === "?") {
-      prop = { key, opt: true, val: parseDef(val[0], resolve) };
-    } else if (Array.isArray(val) && val.length === 3 && val[1] === "=") {
-      prop = {
-        key,
-        opt: false,
-        val: parseDef(val[0], resolve),
-        def: val[2],
-        defFactory: typeof val[2] === "function",
-        hasDefault: true
-      };
-    } else if (isEmbedded(val)) {
-      prop = val.hasDefault ? {
-        key,
-        opt: false,
-        val: embed(val),
-        def: val.hasDefaultOutput ? val.defaultOutput : val.defaultValue,
-        defFactory: typeof val.defaultValue === "function",
-        hasDefault: true,
-        defValidated: val.hasDefaultOutput
-      } : { key, opt: false, val: embed(val) };
-    } else {
-      prop = {
-        key,
-        opt: false,
-        val: isObjectDefinition(val) ? parseObjectDefinition(val, resolve) : parseDef(val, resolve)
-      };
-    }
+    const prop = parseProp(key, false, val, resolve);
     if (simple && (prop.hasDefault || !isSimpleIR(prop.val)))
       simple = false;
     addObjectProp(props, spreadKeys, prop);
@@ -15633,6 +15627,40 @@ function isSimpleIR(ir) {
   ir[kSimpleOwner] = ir;
   return simple;
 }
+var nonUnit = Symbol("non-primitive-unit");
+function primitiveUnit(ir) {
+  if (ir.k === "null")
+    return null;
+  if (ir.k === "undefined")
+    return;
+  if (ir.k === "lit" && (ir.v === null || typeof ir.v !== "object" && typeof ir.v !== "function"))
+    return ir.v;
+  return nonUnit;
+}
+function isSimpleUnion(members) {
+  if (members.length < 2)
+    return false;
+  if (members.length === 2) {
+    const a = primitiveUnit(members[0]);
+    const b = primitiveUnit(members[1]);
+    if (a !== nonUnit && b !== nonUnit)
+      return a !== b && !(typeof a === "boolean" && typeof b === "boolean");
+    const other = a === null || a === undefined ? members[1] : b === null || b === undefined ? members[0] : undefined;
+    return other?.k === "string" || other?.k === "number" || other?.k === "boolean" || other?.k === "bigint" || other?.k === "symbol";
+  }
+  const first = primitiveUnit(members[0]);
+  if (first === nonUnit)
+    return false;
+  const values = new Set;
+  values.add(first);
+  for (let i = 1;i < members.length; i++) {
+    const value = primitiveUnit(members[i]);
+    if (value === nonUnit || values.has(value))
+      return false;
+    values.add(value);
+  }
+  return true;
+}
 function scanSimpleIR(ir) {
   switch (ir.k) {
     case "intersection":
@@ -15643,23 +15671,7 @@ function scanSimpleIR(ir) {
     case "refine":
       return scanSimpleIR(ir.base);
     case "union":
-      if (ir.members.length < 2)
-        return false;
-      if (ir.members.length === 2 && ir.members.every((member) => member.k === "lit" && typeof member.v === "boolean")) {
-        return false;
-      }
-      for (let index = 0;index < ir.members.length; index++) {
-        const member = ir.members[index];
-        if (member.k !== "lit" || member.v !== null && (typeof member.v === "object" || typeof member.v === "function")) {
-          return false;
-        }
-        for (let previous = 0;previous < index; previous++) {
-          const candidate = ir.members[previous];
-          if (candidate.k === "lit" && candidate.v === member.v)
-            return false;
-        }
-      }
-      return true;
+      return isSimpleUnion(ir.members);
     case "array":
       return scanSimpleIR(ir.el);
     case "tuple":
@@ -15915,37 +15927,40 @@ function expectedOf(ir) {
   }
 }
 
+// node_modules/@oh-my-pi/omptype/src/jsonschema/subschema-keywords.ts
+var SUBSCHEMA_KEYWORDS = new Map([
+  ["items", "schemas"],
+  ["additionalItems", "schemas"],
+  ["prefixItems", "schemas"],
+  ["contains", "schemas"],
+  ["additionalProperties", "schemas"],
+  ["propertyNames", "schemas"],
+  ["unevaluatedItems", "schemas"],
+  ["unevaluatedProperties", "schemas"],
+  ["not", "schemas"],
+  ["if", "schemas"],
+  ["then", "schemas"],
+  ["else", "schemas"],
+  ["allOf", "schemas"],
+  ["anyOf", "schemas"],
+  ["oneOf", "schemas"],
+  ["contentSchema", "schemas"],
+  ["properties", "map"],
+  ["patternProperties", "map"],
+  ["$defs", "map"],
+  ["definitions", "map"],
+  ["dependentSchemas", "map"],
+  ["dependencies", "map"]
+]);
+function subschemaKind(keyword) {
+  return SUBSCHEMA_KEYWORDS.get(keyword);
+}
+
 // node_modules/@oh-my-pi/omptype/src/jsonschema/resolve.ts
 var VOCAB_APPLICATOR = 1;
 var VOCAB_VALIDATION = 2;
 var VOCAB_UNEVALUATED = 4;
 var VOCAB_ALL = VOCAB_APPLICATOR | VOCAB_VALIDATION | VOCAB_UNEVALUATED;
-var SCHEMAS = 1;
-var SCHEMA_MAP = 2;
-var SUBSCHEMA_KEYWORDS = new Map([
-  ["items", SCHEMAS],
-  ["additionalItems", SCHEMAS],
-  ["prefixItems", SCHEMAS],
-  ["contains", SCHEMAS],
-  ["additionalProperties", SCHEMAS],
-  ["propertyNames", SCHEMAS],
-  ["unevaluatedItems", SCHEMAS],
-  ["unevaluatedProperties", SCHEMAS],
-  ["not", SCHEMAS],
-  ["if", SCHEMAS],
-  ["then", SCHEMAS],
-  ["else", SCHEMAS],
-  ["allOf", SCHEMAS],
-  ["anyOf", SCHEMAS],
-  ["oneOf", SCHEMAS],
-  ["contentSchema", SCHEMAS],
-  ["properties", SCHEMA_MAP],
-  ["patternProperties", SCHEMA_MAP],
-  ["$defs", SCHEMA_MAP],
-  ["definitions", SCHEMA_MAP],
-  ["dependentSchemas", SCHEMA_MAP],
-  ["dependencies", SCHEMA_MAP]
-]);
 
 // node_modules/@oh-my-pi/omptype/src/jsonschema/runtime.ts
 var patterns = new Map;
@@ -15993,6 +16008,25 @@ function walk(ir, value, path = []) {
 function fail(path, expected, data) {
   const storedPath = path.length === 0 ? undefined : path.length === 1 ? path[0] : [...path];
   return new OmpErrors(storedPath, expected, data);
+}
+function visitInto(errors, ir, value, key, path, target) {
+  path.push(key);
+  const result = visit2(ir, value, path);
+  path.pop();
+  return collectVisit(errors, result, key, target);
+}
+function collectVisit(errors, result, key, target) {
+  if (result instanceof OmpErrors)
+    return errors ? errors.append(result) : result;
+  if (target)
+    target[key] = result;
+  return errors;
+}
+function failInto(errors, path, key, expected, data) {
+  path.push(key);
+  const error = fail(path, expected, data);
+  path.pop();
+  return errors ? errors.append(error) : error;
 }
 function checks(ir, v) {
   if (typeof v !== "object" || v === null || !hasAlias(ir))
@@ -16263,18 +16297,9 @@ function visitNode(ir, v, path) {
       const morph = hasMorph(ir.el);
       const out = morph ? new Array(v.length) : v;
       let errors;
+      const target = morph ? out : undefined;
       for (let index = 0;index < v.length; index++) {
-        path.push(index);
-        const element = visit2(ir.el, v[index], path);
-        path.pop();
-        if (element instanceof OmpErrors) {
-          if (errors)
-            errors.append(element);
-          else
-            errors = element;
-        } else if (morph) {
-          out[index] = element;
-        }
+        errors = visitInto(errors, ir.el, v[index], index, path, target);
       }
       return errors ?? out;
     }
@@ -16295,77 +16320,32 @@ function visitNode(ir, v, path) {
       const prefixCount = Math.min(ir.prefix.length, postfixStart);
       const morph = hasMorph(ir);
       const output = morph ? [...v] : v;
+      const target = morph ? output : undefined;
       let errors;
       for (let index = 0;index < prefixCount; index++) {
-        path.push(index);
-        const item = visit2(ir.prefix[index].val, v[index], path);
-        path.pop();
-        if (item instanceof OmpErrors) {
-          if (errors)
-            errors.append(item);
-          else
-            errors = item;
-        } else if (morph) {
-          output[index] = item;
-        }
+        errors = visitInto(errors, ir.prefix[index].val, v[index], index, path, target);
       }
       for (let index = prefixCount;index < ir.prefix.length; index++) {
         const item = ir.prefix[index];
         if (item.hasDefault && morph) {
           const payload = item.def;
           if (item.defFactory && typeof payload === "function") {
-            path.push(index);
-            const resolved = visit2(item.val, payload(), path);
-            path.pop();
-            if (resolved instanceof OmpErrors) {
-              if (errors)
-                errors.append(resolved);
-              else
-                errors = resolved;
-            } else {
-              output[index] = resolved;
-            }
+            errors = visitInto(errors, item.val, payload(), index, path, output);
           } else {
             output[index] = materializeDefault(payload);
           }
         } else if (!item.opt) {
-          path.push(index);
-          const error = fail(path, expectedOf(item.val), MISSING);
-          path.pop();
-          if (errors)
-            errors.append(error);
-          else
-            errors = error;
+          errors = failInto(errors, path, index, expectedOf(item.val), MISSING);
         }
       }
       if (ir.variadic !== undefined) {
         for (let index = prefixCount;index < postfixStart; index++) {
-          path.push(index);
-          const item = visit2(ir.variadic, v[index], path);
-          path.pop();
-          if (item instanceof OmpErrors) {
-            if (errors)
-              errors.append(item);
-            else
-              errors = item;
-          } else if (morph) {
-            output[index] = item;
-          }
+          errors = visitInto(errors, ir.variadic, v[index], index, path, target);
         }
       }
       for (let index = 0;index < ir.postfix.length; index++) {
         const inputIndex = postfixStart + index;
-        path.push(inputIndex);
-        const item = visit2(ir.postfix[index], v[inputIndex], path);
-        path.pop();
-        if (item instanceof OmpErrors) {
-          if (errors)
-            errors.append(item);
-          else
-            errors = item;
-        } else if (morph) {
-          output[inputIndex] = item;
-        }
+        errors = visitInto(errors, ir.postfix[index], v[inputIndex], inputIndex, path, target);
       }
       return errors ?? output;
     }
@@ -16389,16 +16369,9 @@ function visitNode(ir, v, path) {
             const payload = p.def;
             if (p.defFactory && typeof payload === "function") {
               path.push(p.key);
-              const resolved = visit2(p.val, payload(), path);
+              const result = visit2(p.val, payload(), path);
               path.pop();
-              if (resolved instanceof OmpErrors) {
-                if (errors)
-                  errors.append(resolved);
-                else
-                  errors = resolved;
-              } else {
-                out[p.key] = resolved;
-              }
+              errors = collectVisit(errors, result, p.key, out);
             } else {
               out[p.key] = materializeDefault(payload);
             }
@@ -16406,26 +16379,13 @@ function visitNode(ir, v, path) {
           }
           if (p.opt || p.hasDefault)
             continue;
-          path.push(p.key);
-          const error = fail(path, expectedOf(p.val), MISSING);
-          path.pop();
-          if (errors)
-            errors.append(error);
-          else
-            errors = error;
+          errors = failInto(errors, path, p.key, expectedOf(p.val), MISSING);
           continue;
         }
         path.push(p.key);
         const result = visit2(p.val, rec[p.key], path);
         path.pop();
-        if (result instanceof OmpErrors) {
-          if (errors)
-            errors.append(result);
-          else
-            errors = result;
-        } else if (out) {
-          out[p.key] = result;
-        }
+        errors = collectVisit(errors, result, p.key, out);
       }
       for (const key in rec) {
         if (!own.call(rec, key))
@@ -16433,69 +16393,27 @@ function visitNode(ir, v, path) {
         let indexed = false;
         if (ir.index !== undefined) {
           indexed = true;
-          path.push(key);
-          const result = visit2(ir.index, rec[key], path);
-          path.pop();
-          if (result instanceof OmpErrors) {
-            if (errors)
-              errors.append(result);
-            else
-              errors = result;
-          } else if (out) {
-            out[key] = result;
-          }
+          errors = visitInto(errors, ir.index, rec[key], key, path, out);
         }
         if (ir.patternIndexes !== undefined) {
           for (const pattern of ir.patternIndexes) {
             if (!checks(pattern.key, key))
               continue;
             indexed = true;
-            path.push(key);
-            const result = visit2(pattern.val, rec[key], path);
-            path.pop();
-            if (result instanceof OmpErrors) {
-              if (errors)
-                errors.append(result);
-              else
-                errors = result;
-            } else if (out) {
-              out[key] = result;
-            }
+            errors = visitInto(errors, pattern.val, rec[key], key, path, out);
           }
         }
         if (ir.extras === "reject" && !indexed && !ir.props.some((prop) => prop.key === key)) {
-          path.push(key);
-          const error = fail(path, "removed", rec[key]);
-          path.pop();
-          if (errors)
-            errors.append(error);
-          else
-            errors = error;
+          errors = failInto(errors, path, key, "removed", rec[key]);
         }
       }
       for (const key of Object.getOwnPropertySymbols(rec)) {
         if (!Object.prototype.propertyIsEnumerable.call(rec, key))
           continue;
         if (ir.symbolIndex !== undefined) {
-          path.push(key);
-          const result = visit2(ir.symbolIndex, rec[key], path);
-          path.pop();
-          if (result instanceof OmpErrors) {
-            if (errors)
-              errors.append(result);
-            else
-              errors = result;
-          } else if (out) {
-            out[key] = result;
-          }
+          errors = visitInto(errors, ir.symbolIndex, rec[key], key, path, out);
         } else if (ir.extras === "reject" && !ir.props.some((prop) => prop.key === key)) {
-          path.push(key);
-          const error = fail(path, "removed", rec[key]);
-          path.pop();
-          if (errors)
-            errors.append(error);
-          else
-            errors = error;
+          errors = failInto(errors, path, key, "removed", rec[key]);
         }
       }
       return errors ?? out ?? v;
@@ -16771,6 +16689,9 @@ function litSource(v) {
 function isPrimitiveLiteral(node) {
   return node.k === "lit" && (node.v === null || typeof node.v !== "object" && typeof node.v !== "function");
 }
+function collectsObjectByDelegate(node) {
+  return node.patternIndexes !== undefined || node.symbolIndex !== undefined || node.props.some((prop) => typeof prop.key === "symbol");
+}
 function rejectsUndefined(node) {
   switch (node.k) {
     case "unknown":
@@ -16951,13 +16872,8 @@ class Builder {
           checks.push(`(()=>{for(const ${symbol} of Object.getOwnPropertySymbols(${v}))if(Object.prototype.propertyIsEnumerable.call(${v},${symbol})&&!(${this.predicate(node.symbolIndex, `${v}[${symbol}]`)}))return false;return true})()`);
         }
         if (node.extras === "reject") {
-          const patternMatch = node.patternIndexes?.map((pattern) => `(${this.predicate(pattern.key, stringKey)})`).join("||") ?? "false";
-          if (node.index === undefined) {
-            checks.push(`(()=>{for(const ${stringKey} in ${v})if(own.call(${v},${stringKey})&&!(${this.declaredCheck(node.props, stringKey)})&&!(${patternMatch}))return false;return true})()`);
-          }
-          if (node.symbolIndex === undefined) {
-            const symbol = this.next("s");
-            checks.push(`(()=>{for(const ${symbol} of Object.getOwnPropertySymbols(${v}))if(Object.prototype.propertyIsEnumerable.call(${v},${symbol})&&!(${this.declaredCheck(node.props, symbol)}))return false;return true})()`);
+          for (const rejection of this.#extraKeyRejections(node, v, stringKey)) {
+            checks.push(`(()=>{${rejection}return true})()`);
           }
         }
         return `(${checks.join("&&")})`;
@@ -16971,6 +16887,47 @@ class Builder {
       default:
         return `!(${this.ref(boundWalk(node))}(${v}) instanceof AE)`;
     }
+  }
+  #pushLengthBounds(node, v, segs, errors) {
+    if (node.min !== undefined) {
+      this.push(`else if(${v}.length<${node.min}){${this.appendError(errors, this.error(segs, `at least length ${node.min}`, `${v}.length`))}}`);
+    }
+    if (node.max !== undefined) {
+      this.push(`else if(${v}.length>${node.max}){${this.appendError(errors, this.error(segs, `at most length ${node.max}`, `${v}.length`))}}`);
+    }
+  }
+  #tupleIndexes(node, v, requiredPrefix) {
+    let postfixStart = `${v}.length`;
+    if (node.postfix.length > 0) {
+      postfixStart = this.next("p");
+      this.push(`const ${postfixStart}=${v}.length-${node.postfix.length};`);
+    }
+    let prefixCount = String(node.prefix.length);
+    if (requiredPrefix !== node.prefix.length) {
+      prefixCount = this.next("n");
+      this.push(`const ${prefixCount}=Math.min(${node.prefix.length},${postfixStart});`);
+    }
+    return { postfixStart, prefixCount };
+  }
+  #pushRejectedExtras(node, v, segs, errors) {
+    if (node.index === undefined) {
+      const key = this.next("k");
+      this.push(`for(const ${key} in ${v})if(own.call(${v},${key})&&!(${this.declaredCheck(node.props, key)})){${this.appendError(errors, this.error([...segs, { d: key }], "removed", `${v}[${key}]`))}}`);
+    }
+    const symbol = this.next("s");
+    this.push(`for(const ${symbol} of Object.getOwnPropertySymbols(${v}))if(Object.prototype.propertyIsEnumerable.call(${v},${symbol})&&!(${this.declaredCheck(node.props, symbol)})){${this.appendError(errors, this.error([...segs, { d: symbol }], "removed", `${v}[${symbol}]`))}}`);
+  }
+  #extraKeyRejections(node, object, stringKey) {
+    const rejections = [];
+    if (node.index === undefined) {
+      const patternMatch = node.patternIndexes?.map((pattern) => `(${this.predicate(pattern.key, stringKey)})`).join("||") ?? "false";
+      rejections.push(`for(const ${stringKey} in ${object})if(own.call(${object},${stringKey})&&!(${this.declaredCheck(node.props, stringKey)})&&!(${patternMatch}))return false;`);
+    }
+    if (node.symbolIndex === undefined) {
+      const symbol = this.next("s");
+      rejections.push(`for(const ${symbol} of Object.getOwnPropertySymbols(${object}))if(Object.prototype.propertyIsEnumerable.call(${object},${symbol})&&!(${this.declaredCheck(node.props, symbol)}))return false;`);
+    }
+    return rejections;
   }
   declaredCheck(props, keyVar) {
     if (props.length === 0)
@@ -17010,12 +16967,7 @@ class Builder {
         return;
       case "array": {
         this.push(`if(!Array.isArray(${v})){${this.appendError(errors, this.error(segs, "an array", failureData))}}`);
-        if (node.min !== undefined) {
-          this.push(`else if(${v}.length<${node.min}){${this.appendError(errors, this.error(segs, `at least length ${node.min}`, `${v}.length`))}}`);
-        }
-        if (node.max !== undefined) {
-          this.push(`else if(${v}.length>${node.max}){${this.appendError(errors, this.error(segs, `at most length ${node.max}`, `${v}.length`))}}`);
-        }
+        this.#pushLengthBounds(node, v, segs, errors);
         this.push("else{");
         const index = this.next("i");
         this.push(`for(let ${index}=0;${index}<${v}.length;${index}++){`);
@@ -17034,16 +16986,7 @@ class Builder {
         if (node.variadic === undefined) {
           this.push(`if(${v}.length>${maximum}){${this.appendError(errors, this.error(segs, `an array of at most length ${maximum}`, failureData))}}else{`);
         }
-        let postfixStart = `${v}.length`;
-        if (node.postfix.length > 0) {
-          postfixStart = this.next("p");
-          this.push(`const ${postfixStart}=${v}.length-${node.postfix.length};`);
-        }
-        let prefixCount = String(node.prefix.length);
-        if (requiredPrefix !== node.prefix.length) {
-          prefixCount = this.next("n");
-          this.push(`const ${prefixCount}=Math.min(${node.prefix.length},${postfixStart});`);
-        }
+        const { postfixStart, prefixCount } = this.#tupleIndexes(node, v, requiredPrefix);
         for (let index = 0;index < node.prefix.length; index++) {
           if (index >= requiredPrefix)
             this.push(`if(${index}<${prefixCount}){`);
@@ -17069,7 +17012,7 @@ class Builder {
         return;
       }
       case "object": {
-        if (node.patternIndexes !== undefined || node.symbolIndex !== undefined || node.props.some((prop) => typeof prop.key === "symbol")) {
+        if (collectsObjectByDelegate(node)) {
           this.emitCollectDelegate(node, v, segs, errors);
           return;
         }
@@ -17092,16 +17035,9 @@ class Builder {
           this.push(`for(const ${key} in ${v})if(own.call(${v},${key})){`);
           this.emitCollectCheck(node.index, `${v}[${key}]`, [...segs, { d: key }], errors);
           this.push("}");
-        } else if (node.extras === "reject") {
-          const key = this.next("k");
-          this.push(`for(const ${key} in ${v})if(own.call(${v},${key})&&!(${this.declaredCheck(node.props, key)})){`);
-          this.push(this.appendError(errors, this.error([...segs, { d: key }], "removed", `${v}[${key}]`)));
-          this.push("}");
         }
-        if (node.extras === "reject") {
-          const symbol = this.next("s");
-          this.push(`for(const ${symbol} of Object.getOwnPropertySymbols(${v}))if(Object.prototype.propertyIsEnumerable.call(${v},${symbol})&&!(${this.declaredCheck(node.props, symbol)})){${this.appendError(errors, this.error([...segs, { d: symbol }], "removed", `${v}[${symbol}]`))}}`);
-        }
+        if (node.extras === "reject")
+          this.#pushRejectedExtras(node, v, segs, errors);
         this.push("}");
         return;
       }
@@ -17112,12 +17048,7 @@ class Builder {
       }
       case "string": {
         this.push(`if(typeof ${v}!=="string"){${this.appendError(errors, this.error(segs, "a string", failureData))}}`);
-        if (node.min !== undefined) {
-          this.push(`else if(${v}.length<${node.min}){${this.appendError(errors, this.error(segs, `at least length ${node.min}`, `${v}.length`))}}`);
-        }
-        if (node.max !== undefined) {
-          this.push(`else if(${v}.length>${node.max}){${this.appendError(errors, this.error(segs, `at most length ${node.max}`, `${v}.length`))}}`);
-        }
+        this.#pushLengthBounds(node, v, segs, errors);
         if (node.url) {
           this.push(`else if(!URL.canParse(${v})){${this.appendError(errors, this.error(segs, "a URL string", failureData))}}`);
         }
@@ -17178,17 +17109,7 @@ class Builder {
       const maximum = node.prefix.length + node.postfix.length;
       this.push(`if(${v}.length>${maximum}){${this.appendError(errors, this.error(segs, `an array of at most length ${maximum}`, failureData))}break ${brk};}`);
     }
-    let postfixStart = `${v}.length`;
-    if (node.postfix.length > 0) {
-      postfixStart = this.next("p");
-      this.push(`const ${postfixStart}=${v}.length-${node.postfix.length};`);
-    }
-    let prefixCount = String(node.prefix.length);
-    if (requiredPrefix !== node.prefix.length) {
-      prefixCount = this.next("n");
-      this.push(`const ${prefixCount}=Math.min(${node.prefix.length},${postfixStart});`);
-    }
-    return { postfixStart, prefixCount, requiredPrefix };
+    return { ...this.#tupleIndexes(node, v, requiredPrefix), requiredPrefix };
   }
   emitDefaultFill(val, def, isFactory, target, segs, errors) {
     if (isFactory && typeof def === "function") {
@@ -17361,7 +17282,7 @@ class Builder {
         return;
       }
       case "object": {
-        if (node.patternIndexes !== undefined || node.symbolIndex !== undefined || node.props.some((prop) => typeof prop.key === "symbol")) {
+        if (collectsObjectByDelegate(node)) {
           this.emitCollectDelegate(node, v, segs, errors, brk, out);
           return;
         }
@@ -17407,14 +17328,9 @@ class Builder {
             this.emitCollectCheck(node.index, `${v}[${key}]`, [...segs, { d: key }], errors);
           }
           this.push("}}");
-        } else if (node.extras === "reject") {
-          const key = this.next("k");
-          this.push(`for(const ${key} in ${v})if(own.call(${v},${key})&&!(${this.declaredCheck(node.props, key)})){${this.appendError(errors, this.error([...segs, { d: key }], "removed", `${v}[${key}]`))}}`);
         }
-        if (node.extras === "reject") {
-          const symbol = this.next("s");
-          this.push(`for(const ${symbol} of Object.getOwnPropertySymbols(${v}))if(Object.prototype.propertyIsEnumerable.call(${v},${symbol})&&!(${this.declaredCheck(node.props, symbol)})){${this.appendError(errors, this.error([...segs, { d: symbol }], "removed", `${v}[${symbol}]`))}}`);
-        }
+        if (node.extras === "reject")
+          this.#pushRejectedExtras(node, v, segs, errors);
         this.push(`${out}=${object};`);
         return;
       }
@@ -17513,14 +17429,8 @@ class Builder {
           this.push("}");
         }
         if (node.extras === "reject") {
-          const patternMatch = node.patternIndexes?.map((pattern) => `(${this.predicate(pattern.key, stringKey)})`).join("||") ?? "false";
-          if (node.index === undefined) {
-            this.push(`for(const ${stringKey} in ${object})if(own.call(${object},${stringKey})&&!(${this.declaredCheck(node.props, stringKey)})&&!(${patternMatch}))return false;`);
-          }
-          if (node.symbolIndex === undefined) {
-            const symbol = this.next("s");
-            this.push(`for(const ${symbol} of Object.getOwnPropertySymbols(${object}))if(Object.prototype.propertyIsEnumerable.call(${object},${symbol})&&!(${this.declaredCheck(node.props, symbol)}))return false;`);
-          }
+          for (const rejection of this.#extraKeyRejections(node, object, stringKey))
+            this.push(rejection);
         }
         return;
       }
@@ -17643,22 +17553,26 @@ function fallback(schema, ctx) {
     return { not: {} };
   return typeof replacement === "object" && replacement !== null ? replacement : schema;
 }
+function isSchemaObject(value) {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+function toDraft7Subschema(value) {
+  return isSchemaObject(value) ? toDraft7(value) : value;
+}
 function toDraft7(schema) {
   const converted = {};
-  for (const key in schema) {
-    const value = schema[key];
+  for (const [key, value] of Object.entries(schema)) {
+    const kind = subschemaKind(key);
     if (key === "$ref" && typeof value === "string") {
       converted.$ref = value.replace("#/$defs/", "#/definitions/");
-    } else if (key === "$defs") {
-      converted.definitions = toDraft7(value);
     } else if (key === "prefixItems" && Array.isArray(value)) {
-      converted.items = value.map((item) => typeof item === "object" && item !== null ? toDraft7(item) : item);
-    } else if (key === "items" && "prefixItems" in schema) {
-      converted.additionalItems = typeof value === "object" && value !== null ? toDraft7(value) : value;
-    } else if (Array.isArray(value)) {
-      converted[key] = value.map((item) => typeof item === "object" && item !== null ? toDraft7(item) : item);
-    } else if (typeof value === "object" && value !== null) {
-      converted[key] = toDraft7(value);
+      converted.items = value.map(toDraft7Subschema);
+    } else if (key === "items" && Array.isArray(schema.prefixItems)) {
+      converted.additionalItems = toDraft7Subschema(value);
+    } else if (kind === "map" && isSchemaObject(value)) {
+      converted[key === "$defs" ? "definitions" : key] = Object.fromEntries(Object.entries(value).map(([name, child]) => [name, toDraft7Subschema(child)]));
+    } else if (kind === "schemas") {
+      converted[key] = Array.isArray(value) ? value.map(toDraft7Subschema) : toDraft7Subschema(value);
     } else {
       converted[key] = value;
     }
@@ -17826,15 +17740,28 @@ function emitUnion(members, ctx) {
     return {};
   if (defined.length === 1)
     return emit(defined[0], ctx);
-  if (defined.every((member) => member.k === "lit" && isJsonValue(member.v))) {
-    const values = defined.map((member) => member.v);
-    const schema = { enum: values };
-    const scalarType = homogeneousScalarType(values);
-    if (scalarType !== undefined)
-      schema.type = scalarType;
-    return schema;
+  const collapsible = defined.filter((member) => member.k === "lit" && isJsonValue(member.v) && (member.desc === undefined || member.descAuto === true));
+  if (collapsible.length === defined.length)
+    return emitEnum(collapsible);
+  if (collapsible.length < 2)
+    return { anyOf: defined.map((member) => emit(member, ctx)) };
+  const anyOf = [];
+  const collapsed = new Set(collapsible);
+  for (const member of defined) {
+    if (member === collapsible[0])
+      anyOf.push(emitEnum(collapsible));
+    else if (!collapsed.has(member))
+      anyOf.push(emit(member, ctx));
   }
-  return { anyOf: defined.map((member) => emit(member, ctx)) };
+  return { anyOf };
+}
+function emitEnum(literals) {
+  const values = literals.map((member) => member.v);
+  const schema = { enum: values };
+  const scalarType = homogeneousScalarType(values);
+  if (scalarType !== undefined)
+    schema.type = scalarType;
+  return schema;
 }
 function homogeneousScalarType(values) {
   const first = jsonScalarType(values[0]);
@@ -18021,6 +17948,16 @@ class Ctx {
     this.error(input);
     return false;
   }
+}
+function predicateStepErrors(result, ctx, predicate, value, fallbackExpectation, errorConfig) {
+  if (result instanceof OmpErrors)
+    return errorConfig === undefined ? result : result.configure(errorConfig);
+  if (ctx.errors)
+    return errorConfig === undefined ? ctx.errors : ctx.errors.configure(errorConfig);
+  if (result)
+    return;
+  const fnName = ctx.expectation === undefined ? predicate.name : undefined;
+  return OmpErrors.single([], ctx.expectation ?? (fnName ? `valid according to ${fnName}` : fallbackExpectation), value, errorConfig);
 }
 var kBase = Symbol("omptype.base");
 var kSteps = Symbol("omptype.steps");
@@ -18556,14 +18493,9 @@ function makeType(ir, steps, meta) {
       if (step.kind !== "filter")
         continue;
       const ctx = new Ctx(data, contextPath);
-      const result = step.fn(data, ctx);
-      if (result instanceof OmpErrors)
-        return errorConfig === undefined ? result : result.configure(errorConfig);
-      if (ctx.errors)
-        return errorConfig === undefined ? ctx.errors : ctx.errors.configure(errorConfig);
-      if (!result) {
-        return OmpErrors.single([], ctx.expectation ?? (step.fn.name ? `valid according to ${step.fn.name}` : "valid (input predicate failed)"), data, errorConfig);
-      }
+      const errors = predicateStepErrors(step.fn(data, ctx), ctx, step.fn, data, "valid (input predicate failed)", errorConfig);
+      if (errors)
+        return errors;
     }
     let out = base(data);
     if (out instanceof OmpErrors)
@@ -18573,15 +18505,9 @@ function makeType(ir, steps, meta) {
         continue;
       const ctx = new Ctx(out, contextPath);
       if (step.kind === "narrow") {
-        const result = step.fn(out, ctx);
-        if (result instanceof OmpErrors) {
-          return errorConfig === undefined ? result : result.configure(errorConfig);
-        }
-        if (ctx.errors)
-          return errorConfig === undefined ? ctx.errors : ctx.errors.configure(errorConfig);
-        if (!result) {
-          return OmpErrors.single([], ctx.expectation ?? (step.fn.name ? `valid according to ${step.fn.name}` : "valid (narrow predicate failed)"), out, errorConfig);
-        }
+        const errors = predicateStepErrors(step.fn(out, ctx), ctx, step.fn, out, "valid (narrow predicate failed)", errorConfig);
+        if (errors)
+          return errors;
       } else {
         try {
           out = step.fn(out, ctx);
@@ -19197,24 +19123,6 @@ function selectNodes(root, kind) {
   visit(root);
   return selected;
 }
-function mergeObjects(left, right) {
-  const props = [...left.props];
-  for (const prop of right.props) {
-    const index = props.findIndex((candidate) => candidate.key === prop.key);
-    if (index < 0)
-      props.push(prop);
-    else
-      props[index] = prop;
-  }
-  return {
-    k: "object",
-    props,
-    index: right.index ?? left.index,
-    symbolIndex: right.symbolIndex ?? left.symbolIndex,
-    patternIndexes: left.patternIndexes === undefined && right.patternIndexes === undefined ? undefined : [...left.patternIndexes ?? [], ...right.patternIndexes ?? []],
-    extras: right.extras === "keep" ? left.extras : right.extras
-  };
-}
 function withShallowExtras(ir, extras) {
   if (ir.k === "object")
     return { ...ir, extras };
@@ -19413,11 +19321,7 @@ function intersectResolved(a, b) {
     return { k: "object", props, index, extras };
   }
   if (a.k === "string" && b.k === "string") {
-    const min = maxOf(a.min, b.min);
-    const max = minOf(a.max, b.max);
-    if (min !== undefined && max !== undefined && min > max) {
-      throw new OmpTypeError("string length intersection is unsatisfiable");
-    }
+    const { min, max } = intersectLengthBounds(a, b, "string");
     return { k: "string", min, max, url: a.url || b.url };
   }
   if (a.k === "number" && b.k === "number") {
@@ -19442,11 +19346,7 @@ function intersectResolved(a, b) {
     };
   }
   if (a.k === "array" && b.k === "array") {
-    const min = maxOf(a.min, b.min);
-    const max = minOf(a.max, b.max);
-    if (min !== undefined && max !== undefined && min > max) {
-      throw new OmpTypeError("array length intersection is unsatisfiable");
-    }
+    const { min, max } = intersectLengthBounds(a, b, "array");
     return { k: "array", el: intersect(a.el, b.el), min, max };
   }
   if (a.k === "tuple" && b.k === "tuple")
@@ -19479,6 +19379,49 @@ function intersectResolved(a, b) {
   const members = [...a.k === "intersection" ? a.members : [a], ...b.k === "intersection" ? b.members : [b]];
   return { k: "intersection", members };
 }
+function hasDisjointStringTags(members) {
+  const first = members[0];
+  if (first?.k !== "object" || first.props.length === 0)
+    return false;
+  const key = first.props[0].key;
+  const tags = new Set;
+  for (const member of members) {
+    if (member.k !== "object")
+      return false;
+    const prop = member.props[0];
+    if (prop === undefined || prop.key !== key || prop.opt)
+      return false;
+    const value = prop.val;
+    if (value.k === "lit" && typeof value.v === "string") {
+      if (tags.has(value.v))
+        return false;
+      tags.add(value.v);
+    } else if (value.k === "union" && value.members.length !== 0) {
+      for (const tag of value.members) {
+        if (tag.k !== "lit" || typeof tag.v !== "string" || tags.has(tag.v))
+          return false;
+        tags.add(tag.v);
+      }
+    } else {
+      return false;
+    }
+  }
+  return true;
+}
+function keepUnionMember(member, index, members) {
+  if (members.length < 2 || hasMorph(member))
+    return true;
+  for (let i = 0;i < members.length; i++) {
+    if (i === index)
+      continue;
+    const candidate = members[i];
+    if (hasMorph(candidate) || !isSubtype(member, candidate))
+      continue;
+    if (!isSubtype(candidate, member) || i < index)
+      return false;
+  }
+  return true;
+}
 function normalizeIR(ir) {
   switch (ir.k) {
     case "intersection": {
@@ -19488,6 +19431,8 @@ function normalizeIR(ir) {
       return members.slice(1).reduce(intersect, members[0]);
     }
     case "union": {
+      if (isSimpleIR(ir))
+        return ir;
       const members = [];
       let changed = false;
       for (let index = 0;index < ir.members.length; index++) {
@@ -19506,24 +19451,26 @@ function normalizeIR(ir) {
         }
       }
       if (members.every((member) => member.k === "lit" && (member.v === null || typeof member.v !== "object" && typeof member.v !== "function"))) {
-        const pruned = [];
+        let count = 0;
+        const values = new Set;
         for (const member of members) {
-          if (member.k === "lit" && pruned.some((candidate) => candidate.k === "lit" && candidate.v === member.v)) {
+          if (!Number.isNaN(member.v) && values.has(member.v)) {
             changed = true;
           } else {
-            pruned.push(member);
+            values.add(member.v);
+            members[count++] = member;
           }
         }
-        if (pruned.length === 0)
+        members.length = count;
+        if (count === 0)
           return { k: "never" };
-        if (pruned.length === 1)
-          return pruned[0];
-        if (pruned.length === 2 && pruned.every((member) => member.k === "lit" && typeof member.v === "boolean")) {
+        if (count === 1)
+          return members[0];
+        if (count === 2 && members.every((member) => typeof member.v === "boolean"))
           return { k: "boolean" };
-        }
-        return changed ? { ...ir, members: pruned } : ir;
+        return changed ? { ...ir, members } : ir;
       }
-      const pruned = members.filter((member, index) => !members.some((candidate, candidateIndex) => candidateIndex !== index && !hasMorph(member) && !hasMorph(candidate) && isSubtype(member, candidate) && (!isSubtype(candidate, member) || candidateIndex < index)));
+      const pruned = hasDisjointStringTags(members) ? members : members.filter(keepUnionMember);
       if (pruned.length === 0)
         return { k: "never" };
       if (pruned.length === 1)
@@ -19531,7 +19478,7 @@ function normalizeIR(ir) {
       if (pruned.length === 2 && pruned.every((member) => member.k === "lit" && typeof member.v === "boolean")) {
         return { k: "boolean" };
       }
-      if (!changed && !pruned.some((member) => member.k === "alias") && pruned.length === ir.members.length && pruned.every((member, index) => member === ir.members[index])) {
+      if (!changed && pruned.length === ir.members.length && !pruned.some((member) => member.k === "alias")) {
         return ir;
       }
       return { ...ir, members: pruned };
@@ -19666,8 +19613,16 @@ function isSubtype(source, target, seen = new WeakMap) {
     return target.members.every((member) => isSubtype(source, member, seen));
   if (source.k === "intersection")
     return source.members.some((member) => isSubtype(member, target, seen));
-  if (source.k === "lit")
+  if (source.k === "lit") {
+    if (target.k === "null")
+      return source.v === null;
+    if (target.k === "undefined")
+      return source.v === undefined;
+    if (target.k === "lit" && (target.v === null || typeof target.v !== "object" && typeof target.v !== "function")) {
+      return source.v === target.v;
+    }
     return !(walk(target, source.v) instanceof OmpErrors);
+  }
   if (source.k === "refine")
     return isSubtype(source.base, target, seen);
   if (source.k === "morph")
@@ -19744,6 +19699,14 @@ function expectedTuple(tuple) {
 }
 function irEquals(left, right) {
   return isSubtype(left, right) && isSubtype(right, left);
+}
+function intersectLengthBounds(a, b, kind) {
+  const min = maxOf(a.min, b.min);
+  const max = minOf(a.max, b.max);
+  if (min !== undefined && max !== undefined && min > max) {
+    throw new OmpTypeError(`${kind} length intersection is unsatisfiable`);
+  }
+  return { min, max };
 }
 function maxOf(a, b) {
   if (a === undefined)
@@ -21211,7 +21174,6 @@ function createLinearExtension(options = {}) {
           limit: { type: "integer", minimum: 1, maximum: 25, default: 5 },
           activate: { type: "string", minLength: 1 }
         },
-        anyOf: [{ required: ["query"] }, { required: ["activate"] }],
         additionalProperties: false
       },
       loadMode: "essential",
