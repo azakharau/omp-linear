@@ -461,7 +461,6 @@ export function createLinearExtension(options: LinearExtensionOptions = {}): Ext
      limit: { type: "integer", minimum: 1, maximum: 25, default: 5 },
      activate: { type: "string", minLength: 1 },
     },
-    anyOf: [{ required: ["query"] }, { required: ["activate"] }],
     additionalProperties: false,
    } as never,
    loadMode: "essential",

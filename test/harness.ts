@@ -163,7 +163,7 @@ export async function openSession(o: SessionOptions): Promise<HostSession> {
   agentDisplayName: agentId,
   modelRegistry: registry,
   sessionManager: o.sessionManager,
-  settings: o.settingsInstance ?? o.host.Settings.isolated({ "plan.enabled": false, "tools.xdevDocs": "catalog", ...(o.settings ?? {}) }),
+  settings: o.settingsInstance ?? o.host.Settings.isolated({ "plan.enabled": false, "tools.commandDocs": "catalog", ...(o.settings ?? {}) }),
   model: o.modelUrl ? { ...base, baseUrl: `${o.modelUrl}v1` } : base,
   getApiKey: () => "offline-key",
   disableExtensionDiscovery: true,
