@@ -1,14 +1,6 @@
 /**
  * Native Oh My Pi extension for Linear.
  *
- * Always active as native top-level functions (`loadMode: "essential"`, never in the activatable
- * set): `linear_tool_search` and the ergonomic `linear_*` ops for daily work. The search returns
- * ranked candidates from the private catalog and, given `activate`, adds one more tool to the
- * session's working set of at most `MAX_ACTIVE` activated tools (the oldest one is removed).
- * Everything else — the `onDemand` ergonomic ops (agent sessions), the 495 typed `lq_*`/`lm_*`
- * operations, `linear_schema_help`, `linear_connections` and the `linear_graphql` fallback — is
- * registered `defaultInactive`.
- *
  * Credentials live under the host agent dir (never under cwd). The selected connection and the
  * activated tools are persisted as `linear-state` entries. The author of every outbound call
  * is the host-provided `ctx.agent` identity (OMP >= 18.20.0); `actor=app` connections attribute a
@@ -17,7 +9,9 @@
  */
 import { randomUUID } from "node:crypto";
 import * as path from "node:path";
-import type { ToolApproval } from "@oh-my-pi/pi-agent-core";
+import { validateToolArguments } from "@oh-my-pi/pi-ai";
+import { type Settings, findScopedSettings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { cfgToolsApproval, cfgToolsApprovalMode } from "@oh-my-pi/pi-coding-agent/tools/settings";
 import {
 	type ExtensionAPI,
 	type ExtensionCommandContext,
@@ -257,17 +251,20 @@ export function createLinearExtension(options: LinearExtensionOptions = {}): Ext
  const attributionEnabled = options.attribution !== false;
  const index = searchIndex(catalog);
  const targets = attributionTargets(getSchema());
- const activatable = new Set<string>([
-  ...UTILITY_TOOLS,
-  ...ergonomicOps.filter(op => op.onDemand).map(op => op.name),
-  ...catalog.map(d => d.tool),
- ]);
+ const operations = new Map(catalog.map(d => [d.tool, d]));
+ const routes = { Query: "linear_query", Mutation: "linear_mutation" } as const;
+ const direct = [...UTILITY_TOOLS, ...ergonomicOps.filter(op => op.onDemand).map(op => op.name)];
+ const fixed = [...direct, ...Object.values(routes)];
+ const activatable = new Set([...direct, ...operations.keys()]);
+ const managed = new Set([...activatable, ...Object.values(routes)]);
 
  return (pi: ExtensionAPI) => {
   const storeFile = path.join(options.agentDir ?? getAgentDir(), "linear", "connections.json");
   const store: CredentialStore = createCredentialStore(storeFile);
   let state: LinearSessionState = emptyState();
   let activationChain: Promise<unknown> = Promise.resolve();
+  let fixedCatalog = false;
+  let settings: Settings | undefined;
 
   /**
    * The connection for this call: the session choice (/linear-use), then `linear.defaultConnection`,
@@ -426,16 +423,25 @@ export function createLinearExtension(options: LinearExtensionOptions = {}): Ext
    }
    const restored = state.activeOperations.filter(tool => activatable.has(tool)).slice(-MAX_ACTIVE);
    state = { ...state, activeOperations: restored };
+   await syncCatalog(ctx, true);
+  }
+
+  async function syncCatalog(ctx: ExtensionContext, restore = false): Promise<void> {
+   const native = ctx.model?.provider === "antigravity-cli";
+   if (!activationEnabled || (!restore && native === fixedCatalog)) return;
    const active = pi.getActiveTools();
-   // The host may keep the previous session's tools across a switch: drop extras, add missing ones.
-   const drifted = restored.some(tool => !active.includes(tool)) || active.some(tool => activatable.has(tool) && !restored.includes(tool));
-   if (activationEnabled && drifted) {
-    await pi.setActiveTools([...new Set([...active.filter(tool => !activatable.has(tool)), ...restored])]);
+   const enabled = active.includes(SEARCH_TOOL);
+   const next = !enabled ? [] : native ? fixed : state.activeOperations;
+   if (next.some(name => !active.includes(name)) || active.some(name => managed.has(name) && !next.includes(name))) {
+    await pi.setActiveTools([...active.filter(name => !managed.has(name)), ...next]);
    }
+   fixedCatalog = native && enabled;
+   settings = fixedCatalog ? findScopedSettings(ctx.cwd) : undefined;
   }
 
   pi.on("session_start", async (_event, ctx) => onSessionOpen(ctx));
   pi.on("session_switch", async (_event, ctx) => onSessionOpen(ctx));
+  pi.on("before_agent_start", async (_event, ctx) => syncCatalog(ctx));
   pi.on("tool_call", async (event, ctx) => {
    let named: string[];
    try {
@@ -453,7 +459,7 @@ export function createLinearExtension(options: LinearExtensionOptions = {}): Ext
    name: SEARCH_TOOL,
    label: "Linear tool search",
    description:
-    "Search the private Linear catalog by natural language; returns ranked candidates only. The ergonomic linear_* tools for issues, comments, relations, projects, milestones, documents and teams are always available: use them first. Search finds the linear_agent_* tools that report agent work into Linear agent sessions, the 495 typed lq_*/lm_* operations for everything else, plus linear_schema_help, linear_connections and the linear_graphql fallback. Pass `activate` with an exact tool name to add it to this session; up to 6 activated tools stay available, the oldest is removed.",
+    "Search Linear operations by query. Prefer the standard linear_* tools. Pass activate with an exact name. With linear_query and linear_mutation, this returns the route and argument schema. Otherwise it activates the tool.",
    parameters: {
     type: "object",
     properties: {
@@ -468,7 +474,7 @@ export function createLinearExtension(options: LinearExtensionOptions = {}): Ext
    async execute(_id, params) {
     const { query, limit, activate: toActivate } = params as { query?: string; limit?: number; activate?: string };
     if (!query && !toActivate) throw new Error("linear_tool_search needs `query` and/or `activate`");
-    const activation = toActivate ? await activate(toActivate) : null;
+    const activation = toActivate && !fixedCatalog ? await activate(toActivate) : null;
     const active = new Set(pi.getActiveTools());
     const max = limit ?? 5;
     const hits = query ? search(index, query, max + 1) : [];
@@ -481,7 +487,16 @@ export function createLinearExtension(options: LinearExtensionOptions = {}): Ext
      score: Number(hit.score.toFixed(3)),
      summary: hit.summary,
      active: active.has(hit.tool),
+     ...(fixedCatalog && (hit.kind === "Query" || hit.kind === "Mutation") ? { call: routes[hit.kind] } : {}),
     }));
+    if (fixedCatalog) {
+     const op = toActivate && operations.get(toActivate);
+     if (toActivate && !op && !ALWAYS_ACTIVE.has(toActivate) && !direct.includes(toActivate)) throw new Error(`Unknown Linear tool "${toActivate}"`);
+     const details = op
+      ? { candidates, call: routes[op.kind], operation: op.tool, parameters: withoutIntent(op.parameters) }
+      : { candidates, call: toActivate };
+     return text(JSON.stringify(details), details);
+    }
     const lines: string[] = [];
     if (toActivate) {
      lines.push(
@@ -562,7 +577,7 @@ export function createLinearExtension(options: LinearExtensionOptions = {}): Ext
     const payload = {
      selected: state.connectionId,
      effective: effectiveConnection(ctx.cwd),
-     activeOperations: state.activeOperations,
+     activeOperations: fixedCatalog ? fixed : state.activeOperations,
      author: state.actor,
      connections: store.list(),
     };
@@ -592,9 +607,16 @@ export function createLinearExtension(options: LinearExtensionOptions = {}): Ext
    });
   }
 
-  for (const descriptor of catalog) {
-   const approval: ToolApproval = typedApproval(descriptor);
+  async function executeTyped(descriptor: OperationDescriptor, args: Record<string, unknown>, signal: AbortSignal | undefined, ctx: ExtensionContext) {
+   const call = openCall(ctx);
    const target = descriptor.kind === "Mutation" ? targets.get(descriptor.root) : undefined;
+   const attributed = target && attributes(call) ? attributeTypedArgs(args, target, call.author.label) : args;
+   const { document, variables } = composeOperation(descriptor, attributed);
+   const result = await call.client.execute(document, variables, { signal });
+   return renderResult(result, descriptor.kind === "Mutation" ? [descriptor.root] : []);
+  }
+
+  for (const descriptor of catalog) {
    pi.registerTool({
     name: descriptor.tool,
     label: `${descriptor.kind}.${descriptor.root}`,
@@ -602,14 +624,48 @@ export function createLinearExtension(options: LinearExtensionOptions = {}): Ext
     parameters: withoutIntent(descriptor.parameters) as never,
     loadMode: "essential",
     defaultInactive: true,
-    approval,
-    async execute(_id, params, signal, _onUpdate, ctx) {
-     const call = openCall(ctx);
-     const args = params as Record<string, unknown>;
-     const attributed = target && attributes(call) ? attributeTypedArgs(args, target, call.author.label) : args;
-     const { document, variables } = composeOperation(descriptor, attributed);
-     const result = await call.client.execute(document, variables, { signal });
-     return renderResult(result, descriptor.kind === "Mutation" ? [descriptor.root] : []);
+    approval: typedApproval(descriptor),
+    execute: (_id, params, signal, _onUpdate, ctx) => executeTyped(descriptor, params as Record<string, unknown>, signal, ctx),
+   });
+  }
+
+  for (const kind of ["Query", "Mutation"] as const) {
+   const name = routes[kind];
+   const tier = kind === "Query" ? "read" : "write";
+   pi.registerTool({
+    name,
+    label: `Linear ${kind}`,
+    description: `Run a typed ${kind} from linear_tool_search. Pass the exact ${kind === "Query" ? "lq_" : "lm_"} name as operation and its arguments as args.`,
+    parameters: objectSchema({
+     operation: { type: "string", minLength: 1 },
+     args: { type: "object", additionalProperties: true },
+    }, ["operation", "args"]) as never,
+    loadMode: "essential",
+    defaultInactive: true,
+    approval(input) {
+     const operation = (input as { operation?: string } | undefined)?.operation;
+     if (!settings || !operation || operations.get(operation)?.kind !== kind) return { tier, policy: "deny" };
+     const policies: Record<string, unknown> = cfgToolsApproval.get(settings);
+     const configured = policies[operation];
+     const policy = typeof configured === "string" ? configured.trim().toLowerCase() : undefined;
+     if (policy === "deny" || policy === "prompt") return { tier, policy };
+     const routePolicy = policies[name];
+     if (typeof routePolicy === "string" && routePolicy.trim().toLowerCase() === "allow") return tier;
+     const mode = cfgToolsApprovalMode.get(settings);
+     if (tier === "write" && (mode === "always-ask" || mode === "always-ask-cached")) {
+      return { tier, override: true, reason: `Approve ${operation} for this call only.` };
+     }
+     return tier;
+    },
+    async execute(id, params, signal, _onUpdate, ctx) {
+     const { operation, args } = params as { operation: string; args: Record<string, unknown> };
+     const op = operations.get(operation);
+     if (!fixedCatalog || op?.kind !== kind) throw new Error(`Invalid operation for ${name}: ${operation}`);
+     const checked = validateToolArguments(
+      { name: operation, description: op.description, parameters: withoutIntent(op.parameters) as never },
+      { type: "toolCall", id, name: operation, arguments: args },
+     );
+     return executeTyped(op, checked, signal, ctx);
     },
    });
   }

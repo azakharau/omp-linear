@@ -5,6 +5,13 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.3.0] - 2026-12-12
+
+### Fixed
+
+- Antigravity CLI now keeps a fixed tool list. Search returns the argument schema and the
+  `linear_query` or `linear_mutation` route without a conversation restart.
+
 ## [1.2.2] - 2026-12-11
 
 ### Fixed
@@ -157,6 +164,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A late HTTP 401 drops only the cached app token it carried, not its replacement.
 - Credential files must be regular files of at most 64 KiB.
 
+[1.3.0]: https://github.com/azakharau/omp-linear/compare/v1.2.2...v1.3.0
 [1.2.2]: https://github.com/azakharau/omp-linear/compare/v1.2.1...v1.2.2
 [1.2.1]: https://github.com/azakharau/omp-linear/compare/v1.2.0...v1.2.1
 [1.2.0]: https://github.com/azakharau/omp-linear/compare/v1.1.1...v1.2.0
