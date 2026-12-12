@@ -1,6 +1,7 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { resolveApproval, sessionApprovalScope } from "@oh-my-pi/pi-coding-agent/tools/approval";
 import { type Connection, createCredentialStore } from "../src/auth/store";
 import { authorLabel, resolveAuthor } from "../src/identity/actor";
 import { ALWAYS_ACTIVE, SEARCH_TOOL, createLinearExtension } from "../src/index";
@@ -103,6 +104,7 @@ const sentinel = (pi: { registerTool(def: unknown): void }) =>
 
 interface Scenario {
 	script: ScriptedCall[];
+	modelProvider?: string;
 	endpoint?: string;
 	activation?: boolean;
 	attribution?: boolean;
@@ -134,6 +136,7 @@ async function withSession<T>(o: Scenario, body: (session: HostSession, model: R
 		sessionManager: o.sessionManager ?? host.SessionManager.inMemory(),
 		extensions: [sentinel, extension],
 		modelUrl: model.url,
+		modelProvider: o.modelProvider,
 		toolNames: ["unrelated_sentinel", "read", "write"],
 		settings: o.settings,
 		settingsInstance: o.settingsInstance,
@@ -187,6 +190,61 @@ describe("linear extension in a real OMP session", () => {
 			for (const name of ["lm_issueCreate", "lq_issue"]) expect(body).not.toContain(name);
 		});
 	}, 30_000); // First session in the file: cold host start-up.
+
+	test("Antigravity keeps its tool list through search and enforces the original operation's tier, policy and author", async () => {
+		const remove = await storeConnection(connection("fixed-catalog", "app"));
+		const linear = fakeLinear(({ query }) => query.includes("issueCreate")
+			? { data: { issueCreate: { success: true, issue: { identifier: "ENG-123" } } } }
+			: { data: { viewer: { id: "viewer-1" } } });
+		const sessionManager = host.SessionManager.inMemory();
+		seedState(sessionManager, { connectionId: "fixed-catalog", activeOperations: ["lm_projectUpdate"], actor: null });
+		const create = { i: "Create", operation: "lm_issueCreate", args: { input: { teamId: "team-1", title: "Test" } } };
+		const script: ScriptedCall[] = [
+			activateCall("lm_projectUpdate"),
+			searchCall({ query: "viewer", activate: "lq_viewer" }),
+			["linear_query", { i: "Read", operation: "lq_viewer", args: { selection: "{ id }" } }],
+			["linear_query", create],
+			["linear_mutation", { i: "Update", operation: "lm_projectUpdate", args: { id: "p", input: { name: "Denied" } } }],
+			["linear_mutation", { ...create, args: {} }],
+			["linear_mutation", create],
+		];
+		try {
+			await withSession({
+				script, sessionManager, modelProvider: "antigravity-cli", endpoint: `${linear.url}graphql`,
+				child: { name: "build", parentId: "Main" }, settings: { "tools.approval": { lm_projectUpdate: "deny" } },
+			}, async (session, model) => {
+				await session.prompt("Inspect and use the catalog");
+				const first = model.requests[0]!;
+				expect(linearToolsOf(first)).toContain("linear_query");
+				expect(linearToolsOf(first)).not.toContain("lm_projectUpdate");
+				for (const request of model.requests) expect(linearToolsOf(request)).toEqual(linearToolsOf(first));
+				const result = (n: number) => toolOutputs(model.requests[n]!).at(-1)!;
+				expect(JSON.parse(result(1))).toMatchObject({ call: "linear_mutation", operation: "lm_projectUpdate", parameters: { required: ["input", "id"] } });
+				expect(JSON.parse(result(2))).toMatchObject({ call: "linear_query", operation: "lq_viewer" });
+				expect(result(3)).toContain("viewer-1");
+				expect(result(4)).toMatch(/denied|blocked|invalid operation/i);
+				expect(result(5)).toMatch(/denied|blocked/i);
+				expect(result(6)).toMatch(/validation|required/i);
+				expect(result(7)).toContain("ENG-123");
+				expect(linear.requests).toHaveLength(2);
+				expect(linear.requests[1]!.body.variables?.input).toMatchObject({ createAsUser: "Builder" });
+			});
+		} finally {
+			linear.stop();
+			await remove();
+		}
+	}, 30_000);
+
+	test("approval of a routed mutation cannot authorize other mutations for the session", async () => {
+		for (const mode of ["always-ask", "always-ask-cached"] as const) {
+			await withSession({ script: [], modelProvider: "antigravity-cli", settings: { "tools.approvalMode": mode } }, async session => {
+				const tool = session.getToolByName("linear_mutation")!;
+				const decision = resolveApproval(tool, { operation: "lm_issueCreate", args: { input: { teamId: "team-1", title: "Test" } } }, mode);
+				expect(decision.policy).toBe("prompt");
+				expect(sessionApprovalScope(decision, tool.name)).toBeUndefined();
+			});
+		}
+	});
 
 	test("a query returns candidates only and activates nothing", async () => {
 		await withSession({ script: [searchCall({ query: "create issue" })] }, async (session, model) => {

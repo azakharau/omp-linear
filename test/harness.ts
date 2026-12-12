@@ -7,6 +7,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
+import type { AgentTool } from "@oh-my-pi/pi-agent-core";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 export const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 export const PRISTINE_HOST = path.join(ROOT, "node_modules", "@oh-my-pi", "pi-coding-agent", "src");
@@ -33,6 +34,7 @@ export interface HostSession {
  prompt(text: string): Promise<void>;
  getActiveToolNames(): string[];
  getAllToolNames(): string[];
+ getToolByName(name: string): AgentTool | undefined;
  setActiveToolsByName(names: string[]): Promise<void>;
  sessionManager: HostSessionManager;
  dispose(): Promise<void>;
@@ -138,6 +140,7 @@ export interface SessionOptions {
  /** In-process factories; omit when the session loads the package through `additionalExtensionPaths`. */
  extensions?: unknown[];
  modelUrl?: string;
+ modelProvider?: string;
  toolNames?: string[];
  settings?: Record<string, unknown>;
  /** A fully loaded host `Settings` instance (e.g. from a temp project's `.omp/config.yml`); overrides `settings`. */
@@ -152,7 +155,7 @@ export async function openSession(o: SessionOptions): Promise<HostSession> {
  const cwd = o.cwd ?? ROOT;
  const auth = await o.host.discoverAuthStorage(o.agentDir);
  const registry = new o.host.ModelRegistry(auth);
- registry.authStorage.keys.setRuntime("openai", "offline-key");
+ registry.authStorage.keys.setRuntime(o.modelProvider ?? "openai", "offline-key");
  const base = getBundledModel("openai", "gpt-5");
  if (!base) throw new Error("bundled gpt-5 model missing");
  const agentId = o.agentId ?? `test-${++sequence}`;
@@ -164,7 +167,7 @@ export async function openSession(o: SessionOptions): Promise<HostSession> {
   modelRegistry: registry,
   sessionManager: o.sessionManager,
   settings: o.settingsInstance ?? o.host.Settings.isolated({ "plan.enabled": false, "tools.commandDocs": "catalog", ...(o.settings ?? {}) }),
-  model: o.modelUrl ? { ...base, baseUrl: `${o.modelUrl}v1` } : base,
+  model: o.modelUrl ? { ...base, provider: o.modelProvider ?? base.provider, baseUrl: `${o.modelUrl}v1` } : base,
   getApiKey: () => "offline-key",
   disableExtensionDiscovery: true,
   skills: [],

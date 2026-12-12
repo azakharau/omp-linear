@@ -12,7 +12,17 @@ Native Oh My Pi extension for Linear. It gives OMP agents and `task` subagents:
 
 At start the model sees `linear_tool_search` and the 18 ergonomic ops as native functions.
 Agents use the ergonomic ops first. `linear_tool_search` returns ranked candidates from the
-private catalog for everything else. With `activate: <exact name>` it adds that tool to the
+private catalog for everything else.
+
+On `antigravity-cli`, the list stays fixed so a search does not restart the conversation.
+Agent session tools and utilities are available from the start. For typed operations, pass
+`activate: <exact name>` to search for the argument schema and the tool to call. For example,
+call `linear_query` with `{"operation":"lq_viewer","args":{"selection":"{ id }"}}`.
+Use `linear_mutation` for writes. An operation's `deny` or `prompt` policy still applies.
+In `always-ask` and `always-ask-cached` modes, each routed write needs separate approval.
+An approval for one call cannot authorize other operations through the same tool.
+
+On other providers, `activate: <exact name>` adds that tool to the
 active tools. A session keeps up to 6 activated tools. Activating a seventh removes the oldest
 one, and activating a tool again makes it the newest. Inactive tools stay registered, but their
 names and schemas never reach the model. The agent session ops (`linear_agent_*`) are ergonomic
@@ -28,10 +38,8 @@ OMP 18.20.0 or later. The extension reads the call author from `ctx.agent`, whic
 `linear: host does not expose ctx.agent; OMP >= 18.20.0 is required`.
 
 The `@oh-my-pi/*` host packages are peer dependencies (`>=18.20.0`). The host rewrites these
-imports to its own modules at load time. The extension imports package roots only, with one
-exception: `findScopedSettings` from `@oh-my-pi/pi-coding-agent/config/settings`. The package
-root does not export it, and the extension needs the settings instance of the session that runs
-the call.
+imports to its own modules at load time. The extension reads the current session's settings
+and approval policies from the host's `config/settings` and `tools/settings` modules.
 
 ## Install
 
@@ -174,8 +182,8 @@ relation fails, the error names the new issue and the relations that were and we
 ### Agent sessions
 
 An agent session is the panel where Linear shows an agent's progress on an issue or a comment.
-These ops let an omp agent report its work there. They start inactive; activate them through
-`linear_tool_search`.
+These ops let an omp agent report its work there. Outside Antigravity CLI, activate them
+through `linear_tool_search`.
 
 | Op | Purpose |
 | --- | --- |

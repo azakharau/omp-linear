@@ -72,6 +72,9 @@ __export(exports_kinds_, {
 // src/index.ts
 import { randomUUID as randomUUID2 } from "crypto";
 import * as path4 from "path";
+import { validateToolArguments } from "@oh-my-pi/pi-ai";
+import { findScopedSettings as findScopedSettings2 } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { cfgToolsApproval, cfgToolsApprovalMode } from "@oh-my-pi/pi-coding-agent/tools/settings";
 import {
   getAgentDir
 } from "@oh-my-pi/pi-coding-agent";
@@ -21000,16 +21003,19 @@ function createLinearExtension(options = {}) {
   const attributionEnabled = options.attribution !== false;
   const index = searchIndex(catalog);
   const targets = attributionTargets(getSchema());
-  const activatable = new Set([
-    ...UTILITY_TOOLS,
-    ...ergonomicOps.filter((op) => op.onDemand).map((op) => op.name),
-    ...catalog.map((d) => d.tool)
-  ]);
+  const operations = new Map(catalog.map((d) => [d.tool, d]));
+  const routes = { Query: "linear_query", Mutation: "linear_mutation" };
+  const direct = [...UTILITY_TOOLS, ...ergonomicOps.filter((op) => op.onDemand).map((op) => op.name)];
+  const fixed = [...direct, ...Object.values(routes)];
+  const activatable = new Set([...direct, ...operations.keys()]);
+  const managed = new Set([...activatable, ...Object.values(routes)]);
   return (pi) => {
     const storeFile = path4.join(options.agentDir ?? getAgentDir(), "linear", "connections.json");
     const store = createCredentialStore(storeFile);
     let state = emptyState();
     let activationChain = Promise.resolve();
+    let fixedCatalog = false;
+    let settings;
     function resolveConnection(cwd) {
       if (state.connectionId) {
         const connection = store.get(state.connectionId);
@@ -21143,14 +21149,24 @@ function createLinearExtension(options = {}) {
       }
       const restored = state.activeOperations.filter((tool) => activatable.has(tool)).slice(-MAX_ACTIVE);
       state = { ...state, activeOperations: restored };
+      await syncCatalog(ctx, true);
+    }
+    async function syncCatalog(ctx, restore = false) {
+      const native = ctx.model?.provider === "antigravity-cli";
+      if (!activationEnabled || !restore && native === fixedCatalog)
+        return;
       const active = pi.getActiveTools();
-      const drifted = restored.some((tool) => !active.includes(tool)) || active.some((tool) => activatable.has(tool) && !restored.includes(tool));
-      if (activationEnabled && drifted) {
-        await pi.setActiveTools([...new Set([...active.filter((tool) => !activatable.has(tool)), ...restored])]);
+      const enabled = active.includes(SEARCH_TOOL);
+      const next = !enabled ? [] : native ? fixed : state.activeOperations;
+      if (next.some((name) => !active.includes(name)) || active.some((name) => managed.has(name) && !next.includes(name))) {
+        await pi.setActiveTools([...active.filter((name) => !managed.has(name)), ...next]);
       }
+      fixedCatalog = native && enabled;
+      settings = fixedCatalog ? findScopedSettings2(ctx.cwd) : undefined;
     }
     pi.on("session_start", async (_event, ctx) => onSessionOpen(ctx));
     pi.on("session_switch", async (_event, ctx) => onSessionOpen(ctx));
+    pi.on("before_agent_start", async (_event, ctx) => syncCatalog(ctx));
     pi.on("tool_call", async (event, ctx) => {
       let named;
       try {
@@ -21166,7 +21182,7 @@ function createLinearExtension(options = {}) {
     pi.registerTool({
       name: SEARCH_TOOL,
       label: "Linear tool search",
-      description: "Search the private Linear catalog by natural language; returns ranked candidates only. The ergonomic linear_* tools for issues, comments, relations, projects, milestones, documents and teams are always available: use them first. Search finds the linear_agent_* tools that report agent work into Linear agent sessions, the 495 typed lq_*/lm_* operations for everything else, plus linear_schema_help, linear_connections and the linear_graphql fallback. Pass `activate` with an exact tool name to add it to this session; up to 6 activated tools stay available, the oldest is removed.",
+      description: "Search Linear operations by query. Prefer the standard linear_* tools. Pass activate with an exact name. With linear_query and linear_mutation, this returns the route and argument schema. Otherwise it activates the tool.",
       parameters: {
         type: "object",
         properties: {
@@ -21182,7 +21198,7 @@ function createLinearExtension(options = {}) {
         const { query, limit, activate: toActivate } = params;
         if (!query && !toActivate)
           throw new Error("linear_tool_search needs `query` and/or `activate`");
-        const activation = toActivate ? await activate(toActivate) : null;
+        const activation = toActivate && !fixedCatalog ? await activate(toActivate) : null;
         const active = new Set(pi.getActiveTools());
         const max = limit ?? 5;
         const hits = query ? search(index, query, max + 1) : [];
@@ -21193,8 +21209,16 @@ function createLinearExtension(options = {}) {
           kind: hit.kind,
           score: Number(hit.score.toFixed(3)),
           summary: hit.summary,
-          active: active.has(hit.tool)
+          active: active.has(hit.tool),
+          ...fixedCatalog && (hit.kind === "Query" || hit.kind === "Mutation") ? { call: routes[hit.kind] } : {}
         }));
+        if (fixedCatalog) {
+          const op = toActivate && operations.get(toActivate);
+          if (toActivate && !op && !ALWAYS_ACTIVE.has(toActivate) && !direct.includes(toActivate))
+            throw new Error(`Unknown Linear tool "${toActivate}"`);
+          const details = op ? { candidates, call: routes[op.kind], operation: op.tool, parameters: withoutIntent(op.parameters) } : { candidates, call: toActivate };
+          return text2(JSON.stringify(details), details);
+        }
         const lines = [];
         if (toActivate) {
           lines.push(activation?.alwaysActive ? `${toActivate} is always active; call it directly.` : activation?.activated ? `Activated ${toActivate}${activation.evicted.length > 0 ? ` (removed the oldest: ${activation.evicted.join(", ")})` : ""}.` : `Activation of ${toActivate} is disabled in this session (activation seam off).`);
@@ -21259,7 +21283,7 @@ function createLinearExtension(options = {}) {
         const payload = {
           selected: state.connectionId,
           effective: effectiveConnection(ctx.cwd),
-          activeOperations: state.activeOperations,
+          activeOperations: fixedCatalog ? fixed : state.activeOperations,
           author: state.actor,
           connections: store.list()
         };
@@ -21287,9 +21311,15 @@ function createLinearExtension(options = {}) {
         }
       });
     }
-    for (const descriptor of catalog) {
-      const approval = typedApproval(descriptor);
+    async function executeTyped(descriptor, args, signal, ctx) {
+      const call = openCall(ctx);
       const target = descriptor.kind === "Mutation" ? targets.get(descriptor.root) : undefined;
+      const attributed = target && attributes(call) ? attributeTypedArgs(args, target, call.author.label) : args;
+      const { document, variables } = composeOperation(descriptor, attributed);
+      const result = await call.client.execute(document, variables, { signal });
+      return renderResult(result, descriptor.kind === "Mutation" ? [descriptor.root] : []);
+    }
+    for (const descriptor of catalog) {
       pi.registerTool({
         name: descriptor.tool,
         label: `${descriptor.kind}.${descriptor.root}`,
@@ -21297,14 +21327,45 @@ function createLinearExtension(options = {}) {
         parameters: withoutIntent(descriptor.parameters),
         loadMode: "essential",
         defaultInactive: true,
-        approval,
-        async execute(_id, params, signal, _onUpdate, ctx) {
-          const call = openCall(ctx);
-          const args = params;
-          const attributed = target && attributes(call) ? attributeTypedArgs(args, target, call.author.label) : args;
-          const { document, variables } = composeOperation(descriptor, attributed);
-          const result = await call.client.execute(document, variables, { signal });
-          return renderResult(result, descriptor.kind === "Mutation" ? [descriptor.root] : []);
+        approval: typedApproval(descriptor),
+        execute: (_id, params, signal, _onUpdate, ctx) => executeTyped(descriptor, params, signal, ctx)
+      });
+    }
+    for (const kind of ["Query", "Mutation"]) {
+      const name = routes[kind];
+      const tier = kind === "Query" ? "read" : "write";
+      pi.registerTool({
+        name,
+        label: `Linear ${kind}`,
+        description: `Run a typed ${kind} from linear_tool_search. Pass the exact ${kind === "Query" ? "lq_" : "lm_"} name as operation and its arguments as args.`,
+        parameters: objectSchema({
+          operation: { type: "string", minLength: 1 },
+          args: { type: "object", additionalProperties: true }
+        }, ["operation", "args"]),
+        loadMode: "essential",
+        defaultInactive: true,
+        approval(input) {
+          const operation = input?.operation;
+          if (!settings || !operation || operations.get(operation)?.kind !== kind)
+            return { tier, policy: "deny" };
+          const policies = cfgToolsApproval.get(settings);
+          const configured = policies[operation];
+          const policy = typeof configured === "string" ? configured.trim().toLowerCase() : undefined;
+          if (policy === "deny" || policy === "prompt")
+            return { tier, policy };
+          const mode = cfgToolsApprovalMode.get(settings);
+          if (tier === "write" && (mode === "always-ask" || mode === "always-ask-cached")) {
+            return { tier, policy: "prompt", reason: `Approve ${operation} for this call only.` };
+          }
+          return tier;
+        },
+        async execute(id, params, signal, _onUpdate, ctx) {
+          const { operation, args } = params;
+          const op = operations.get(operation);
+          if (!fixedCatalog || op?.kind !== kind)
+            throw new Error(`Invalid operation for ${name}: ${operation}`);
+          const checked = validateToolArguments({ name: operation, description: op.description, parameters: withoutIntent(op.parameters) }, { type: "toolCall", id, name: operation, arguments: args });
+          return executeTyped(op, checked, signal, ctx);
         }
       });
     }
