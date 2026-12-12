@@ -19,8 +19,9 @@ Agent session tools and utilities are available from the start. For typed operat
 `activate: <exact name>` to search for the argument schema and the tool to call. For example,
 call `linear_query` with `{"operation":"lq_viewer","args":{"selection":"{ id }"}}`.
 Use `linear_mutation` for writes. An operation's `deny` or `prompt` policy still applies.
-In `always-ask` and `always-ask-cached` modes, each routed write needs separate approval.
-An approval for one call cannot authorize other operations through the same tool.
+In `always-ask` and `always-ask-cached` modes, approval of a single write applies to that
+call only. Explicit `linear_mutation: allow` and automatic approval still work, but neither
+overrides an operation's `deny` or `prompt` policy.
 
 On other providers, `activate: <exact name>` adds that tool to the
 active tools. A session keeps up to 6 activated tools. Activating a seventh removes the oldest

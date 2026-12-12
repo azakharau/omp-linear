@@ -239,9 +239,21 @@ describe("linear extension in a real OMP session", () => {
 		for (const mode of ["always-ask", "always-ask-cached"] as const) {
 			await withSession({ script: [], modelProvider: "antigravity-cli", settings: { "tools.approvalMode": mode } }, async session => {
 				const tool = session.getToolByName("linear_mutation")!;
-				const decision = resolveApproval(tool, { operation: "lm_issueCreate", args: { input: { teamId: "team-1", title: "Test" } } }, mode);
+				const create = { operation: "lm_issueCreate", args: { input: { teamId: "team-1", title: "Test" } } };
+				const decision = resolveApproval(tool, create, mode);
 				expect(decision.policy).toBe("prompt");
 				expect(sessionApprovalScope(decision, tool.name)).toBeUndefined();
+				expect(resolveApproval(tool, create, "yolo").policy).toBe("allow");
+			});
+			const policies = { linear_mutation: "allow", lm_issueDelete: "deny", lm_projectUpdate: "prompt" };
+			await withSession({ script: [], modelProvider: "antigravity-cli", settings: { "tools.approvalMode": mode, "tools.approval": policies } }, async session => {
+				const tool = session.getToolByName("linear_mutation")!;
+				for (const effective of [mode, "yolo"] as const) {
+					const policyFor = (operation: string) => resolveApproval(tool, { operation, args: {} }, effective, policies).policy;
+					expect(policyFor("lm_issueCreate")).toBe("allow");
+					expect(policyFor("lm_issueDelete")).toBe("deny");
+					expect(policyFor("lm_projectUpdate")).toBe("prompt");
+				}
 			});
 		}
 	});

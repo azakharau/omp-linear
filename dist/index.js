@@ -21353,9 +21353,12 @@ function createLinearExtension(options = {}) {
           const policy = typeof configured === "string" ? configured.trim().toLowerCase() : undefined;
           if (policy === "deny" || policy === "prompt")
             return { tier, policy };
+          const routePolicy = policies[name];
+          if (typeof routePolicy === "string" && routePolicy.trim().toLowerCase() === "allow")
+            return tier;
           const mode = cfgToolsApprovalMode.get(settings);
           if (tier === "write" && (mode === "always-ask" || mode === "always-ask-cached")) {
-            return { tier, policy: "prompt", reason: `Approve ${operation} for this call only.` };
+            return { tier, override: true, reason: `Approve ${operation} for this call only.` };
           }
           return tier;
         },
